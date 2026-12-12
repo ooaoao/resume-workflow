@@ -1,0 +1,78 @@
+{
+  "moka": {
+    "name": "Moka 校招网申系统",
+    "url_hints": [
+      "mokahr.com",
+      "app.mokahr.com"
+    ],
+    "supports_independent_draft_save": true,
+    "upload_overwrites_body": true,
+    "attachment_requires_reopen_check": true,
+    "destructive_hazards": [
+      "上传简历触发智能解析会覆盖已核对的表单正文；进入第二轮对齐后严禁为校验重传简历",
+      "点击提交或存在复合按钮时需人工确认，独立暂存后必须以同一申请重开页面分别核对正文与附件留存"
+    ],
+    "adapter_entry": null,
+    "guide_doc": "docs/网申可选接入.md"
+  },
+  "beisen": {
+    "name": "北森网申系统 (Zhiye)",
+    "url_hints": [
+      ".zhiye.com/form"
+    ],
+    "supports_independent_draft_save": true,
+    "upload_overwrites_body": true,
+    "attachment_requires_reopen_check": true,
+    "destructive_hazards": [
+      "解析区显示文件名或仅选中文件不等于附件已留存，须在重开后的独立附件栏见到可下载入口",
+      "日期“至今”需以页面实际勾选状态为准，不只看控件内部状态"
+    ],
+    "adapter_entry": null,
+    "guide_doc": "docs/网申可选接入.md"
+  },
+  "hotjob": {
+    "name": "HotJob 网申系统 (wecruit)",
+    "url_hints": [
+      "wecruit.hotjob.cn",
+      "hotjob.cn"
+    ],
+    "supports_independent_draft_save": true,
+    "upload_overwrites_body": true,
+    "attachment_requires_reopen_check": true,
+    "destructive_hazards": [
+      "删除中间经历行会清空后续行的部分文字；去重前必须先暂存原文，优先从尾部缩减并回读全部行",
+      "已实测表单保存成功且重开正文一致时，PDF 附件仍可能不显示，不得为补附件触发重传覆盖正文"
+    ],
+    "adapter_entry": null,
+    "guide_doc": "docs/网申可选接入.md"
+  },
+  "guopin": {
+    "name": "国聘网申系统",
+    "url_hints": [
+      "iguopin.com"
+    ],
+    "supports_independent_draft_save": true,
+    "upload_overwrites_body": false,
+    "attachment_requires_reopen_check": true,
+    "destructive_hazards": [
+      "区分板块级独立保存与整份投递按钮，仅在已支持区段内按授权写入"
+    ],
+    "adapter_entry": null,
+    "guide_doc": "docs/网申可选接入.md"
+  },
+  "feishu": {
+    "name": "飞书招聘系统",
+    "url_hints": [
+      "jobs.feishu.cn",
+      "feishu.cn/campus"
+    ],
+    "supports_independent_draft_save": false,
+    "upload_overwrites_body": true,
+    "attachment_requires_reopen_check": true,
+    "destructive_hazards": [
+      "部分页面没有独立暂存入口，未保存前不得刷新或换页，无保存入口时停在复核前交本人处理"
+    ],
+    "adapter_entry": null,
+    "guide_doc": "docs/网申可选接入.md"
+  }
+}

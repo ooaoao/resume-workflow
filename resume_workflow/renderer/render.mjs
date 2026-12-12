@@ -1,5 +1,6 @@
 // Explicit local HTML -> print-media measurement / PDF. Own browser only.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
@@ -7,18 +8,24 @@ import {pageBox} from './render_stage.mjs';
 
 const [html, out, chrome, stage] = process.argv.slice(2);
 if (!html || !out || !chrome || !['html', 'pdf'].includes(stage)) throw Error('HTML OUTPUT CHROME html|pdf required');
+if (typeof globalThis.WebSocket !== 'function') {
+  throw Error('Node.js 22+ with the global WebSocket enabled is required for Chromium rendering');
+}
 const box = pageBox(fs.readFileSync(html, 'utf8'));
 const width = box.px.width - box.marginPx.left - box.marginPx.right;
 const height = box.px.height - box.marginPx.top - box.marginPx.bottom;
-const profile = path.join(out, '.browser-' + process.pid);
-const child = spawn(chrome, ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], {windowsHide:true, stdio:['ignore','ignore','pipe']});
-let socket, stderr = '', sequence = 0, session, closing = false;
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'resume-workflow-chrome-'));
+let child, childClosed, deadline, socket, stderr = '', sequence = 0, session;
 const pending = new Map();
-const deadline = setTimeout(() => {
-  for (const {reject} of pending.values()) reject(Error('renderer deadline exceeded'));
-  // Only this child, never an image-name/process-tree kill.
-  child.kill();
-}, 90000);
+
+async function waitForChildClose() {
+  let timer;
+  try {
+    await Promise.race([childClosed, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function call(method, params = {}, target = session) {
   return new Promise((resolve,reject) => {
@@ -37,6 +44,13 @@ async function evaluate(expression) {
   return result.result.value;
 }
 try {
+  child = spawn(chrome, ['--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], {windowsHide:true, stdio:['ignore','ignore','pipe']});
+  childClosed = new Promise(resolve => child.once('close', resolve));
+  deadline = setTimeout(() => {
+    for (const {reject} of pending.values()) reject(Error('renderer deadline exceeded'));
+    // Only this child, never an image-name/process-tree kill.
+    child.kill();
+  }, 90000);
   const endpoint = await new Promise((resolve,reject) => {
     const timer = setTimeout(() => reject(Error('Chrome startup timeout: ' + stderr.slice(-1000))), 15000);
     child.once('error', error => {
@@ -58,7 +72,7 @@ try {
       }
     });
   });
-  socket = new WebSocket(endpoint);
+  socket = new globalThis.WebSocket(endpoint);
   await new Promise((resolve,reject) => {
     socket.addEventListener('open',resolve,{once:true});
     socket.addEventListener('error',reject,{once:true});
@@ -75,11 +89,9 @@ try {
     }
   });
   socket.addEventListener('close', () => {
-    if (!closing) {
-      for (const item of pending.values()) {
-        clearTimeout(item.timer);
-        item.reject(Error('browser connection lost'));
-      }
+    for (const item of pending.values()) {
+      clearTimeout(item.timer);
+      item.reject(Error('browser connection lost'));
     }
     pending.clear();
   });
@@ -145,7 +157,7 @@ try {
   });
   dom.visibleText = dom.visibleTextFragments.map(fragment=>fragment.text).join('\n');
   const root = (await call('DOM.getDocument', {depth:-1})).root.nodeId;
-  const ids = (await call('DOM.querySelectorAll', {nodeId:root,selector:'.name,.role,.metric-value,.metric-label,.summary,.school,.major,.date,.edu-note,.proj-name,.proj-kind,.proj-role,.proj-label,.proj-text,.skill-label,.skill-text,.hl,.section-title'})).nodeIds;
+  const ids = (await call('DOM.querySelectorAll', {nodeId:root,selector:'.name,.role,.metric-value,.metric-label,.summary,.school,.major,.date,.edu-note,.proj-name,.proj-kind,.proj-role,.proj-label,.proj-text,.skill-label,.skill-body,.skill-text,.hl,.section-title'})).nodeIds;
   dom.platformFonts = [];
   for (const nodeId of ids) {
     const {computedStyle} = await call('CSS.getComputedStyleForNode', {nodeId});
@@ -213,24 +225,34 @@ try {
   fs.writeFileSync(path.join(out,'renderer-error.txt'), String(error.stack) + '\n' + stderr.slice(-3000));
   throw error;
 } finally {
-  closing = true;
-  if (socket?.readyState === WebSocket.OPEN) {
-    try {
-      await call('Browser.close',{},null);
-    } catch (error) {
-      fs.writeFileSync(path.join(out,'browser-close.txt'),String(error));
-    }
-    socket.close();
-  }
-  if (child.exitCode === null && child.signalCode === null) {
-    await Promise.race([new Promise(resolve=>child.once('exit',resolve)),new Promise(resolve=>setTimeout(resolve,3000))]);
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  }
   clearTimeout(deadline);
+  try {
+    if (socket?.readyState === 1) await call('Browser.close',{},null);
+  } catch (error) {
+    console.error('Browser.close failed:', String(error));
+  }
+  try {
+    if (socket && typeof socket.close === 'function' && (socket.readyState === 0 || socket.readyState === 1)) {
+      socket.close();
+    }
+  } catch (error) {
+    console.error('WebSocket close failed:', String(error));
+  }
+  try {
+    if (child?.pid) {
+      await waitForChildClose();
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await waitForChildClose();
+      }
+    }
+  } catch (error) {
+    console.error('Chromium cleanup failed:', String(error));
+  }
   for (const item of pending.values()) clearTimeout(item.timer);
   try {
-    fs.rmSync(profile,{recursive:true,force:true});
+    fs.rmSync(profile,{recursive:true,force:true,maxRetries:3});
   } catch (error) {
-    fs.writeFileSync(path.join(out,'profile-cleanup.txt'),String(error));
+    console.error('profile cleanup skipped:', String(error));
   }
 }

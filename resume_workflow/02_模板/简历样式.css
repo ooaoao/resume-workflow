@@ -130,3 +130,7 @@ html[lang="en"] .proj-lines { table-layout: fixed; }
 html[lang="en"] .proj-label { width: 30mm; padding-right: 2mm; white-space: normal; overflow-wrap: anywhere; }
 html[lang="en"] .skill-label { width: 27mm; white-space: nowrap; }
 html[lang="en"] .skill-body { min-width: 0; }
+
+body.labels-shared .proj-lines { table-layout: fixed; }
+body.labels-shared .proj-label { width: 12mm; padding-right: 0; }
+body.labels-shared .skill-label { width: 17mm; }

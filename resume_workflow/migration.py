@@ -1,10 +1,11 @@
 """Legacy business inventory and explicit editable continuation; no old runtime."""
+from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import posixpath
 import re
-from . import storage as s, legacy, jobs, materials, tasks
-from . import records
+import sqlite3
+from . import evidence, index_db, storage as s, legacy, jobs, materials, recovery, tasks
 
 ROOTS = {
     '02_事实与偏好': 'materials', '03_证明材料': 'evidence',
@@ -55,7 +56,7 @@ def inspect(source_root, registry_file=None):
     excluded_runtime = []
     def files_below(path):
         result = []
-        for candidate, is_directory in legacy._tree_entries(root, path, skip_runtime=True):
+        for candidate, is_directory in legacy.tree_entries(root, path, skip_runtime=True):
             if is_directory:
                 continue
             candidate = s.path(root, _relative(candidate.relative_to(root)))
@@ -98,7 +99,7 @@ def inspect(source_root, registry_file=None):
                                   'historical_artifacts': [_relative(f.relative_to(p)) for f in files if f.suffix.lower() in ('.pdf', '.html')]})
         if category == 'batches' and s.is_dir(base):
             pools = []
-            for pool, is_directory in legacy._tree_entries(root, base, skip_runtime=True):
+            for pool, is_directory in legacy.tree_entries(root, base, skip_runtime=True):
                 if is_directory or pool.name != '岗位清单.json':
                     continue
                 relative = _relative(pool.relative_to(root))
@@ -181,7 +182,7 @@ def query(root, identity, category=None):
 def _source_mapping(root, row):
     source_root = Path(row['source_root'])
     result = {}
-    for original in legacy.source_records(root):
+    for original in legacy.source_records(root, legacy_id=row['id'], authoritative=True):
         if original['legacy_id'] != row['id']:
             continue
         if original.get('state', 'complete') != 'complete':
@@ -248,7 +249,89 @@ def _verify_old_binding(root, local, declared):
             raise ValueError('legacy source/resource bytes differ from their existing binding: ' + local)
 
 
+def _sync_index(root, sync, *args, **kwargs):
+    try:
+        if s.is_file(index_db.db_path(root)):
+            return sync(root, *args, **kwargs) or {}
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return {'index_sync_warning': recovery.index_sync_warning(root, '迁移', exc)}
+    return {}
+
+
+def _sync_job_index(root, job, base, text):
+    return _sync_index(root, index_db.upsert_job, job, rel_dir=base,
+                       json_rel=f'{base}/岗位.json', jd_text=text)
+
+
+def _prepare_task_continuation(root, task_id, job_id, author, legacy_id, history,
+                               job_metadata, *, local_jd, recorded):
+    continuation = history['continuation']
+    origin = {'migration': history['migration'], 'task_source': history['source'],
+              'member': continuation['jd'], 'jd_sha256': continuation['jd_sha256']}
+    task_file = tasks.task_path(task_id) + '/任务.json'
+    with s.lock(root):
+        # The job importer checks the exact archived member, legacy metadata
+        # and current JD bytes, including the older absolute-origin format.
+        job, base, text, changes, job_exists = jobs.stage_import_job(
+            root, job_id, s.path(root, origin['member']), job_metadata,
+            resume_existing=True, source_identity=origin, local_jd=local_jd,
+        )
+        expected_jd = origin['member'] if local_jd else f'{base}/JD_原始.md'
+        if (job['id'] != job_id or not tasks.has_full_jd(job) or not job['jd']
+                or s.path(root, job['jd']) != s.path(root, expected_jd)):
+            raise s.Conflict('legacy task requires its original full JD: ' + job_id)
+        _verify_old_binding(root, job['jd'] if job_exists else origin['member'], origin['jd_sha256'])
+        existing = s.raw(s.path(root, task_file))
+        revision = None
+        if existing is not None:
+            task = tasks.load(root, task_id)
+            prior = task.get('legacy_history') or {}
+            if (not job_exists or task['id'] != task_id or task['job_id'] != job_id
+                    or task['purpose'] != 'resume' or task.get('legacy_id') != legacy_id
+                    or any(prior.get(key) != history[key] for key in ('migration', 'source', 'originals'))
+                    or ('continuation' in prior and prior['continuation'] != continuation)):
+                raise s.Conflict('existing editable task identity or job binding conflict: ' + task_id)
+            revision = task['current_revision']
+            if recorded is not None:
+                if (not revision or recorded.get('state') != 'editable'
+                        or recorded.get('source') != history['source'] or not recorded.get('revision')):
+                    raise s.Conflict('recorded migration step is incomplete: ' + task_id)
+                revision = recorded['revision']
+            if revision:
+                folder, work = tasks.get_revision(root, task_id, revision)
+                bound_job = s.read_json(s.path(folder, '依据/岗位.json'))
+                if (work['revision'] != revision or bound_job['id'] != job_id
+                        or ('continuation' in prior and work.get('source_work') != continuation)):
+                    raise s.Conflict('saved revision does not match the legacy task: ' + task_id)
+                _verify_old_binding(folder, '依据/JD.md', origin['jd_sha256'])
+        else:
+            if recorded is not None:
+                raise s.Conflict('recorded migration task is missing: ' + task_id)
+            # Old in-place jobs can share the same relative original across
+            # migration identities. The path alone cannot prove ownership.
+            if job_exists and local_jd and 'source_identity' not in job:
+                raise s.Conflict('unverified migration identity for existing in-place job: ' + job_id)
+            if not author:
+                raise ValueError('author required')
+            # Publish ownership with the empty task so an interrupted conversion
+            # can distinguish its own reservation from an unrelated empty task.
+            task = {'id': task_id, 'job_id': job_id, 'author': author, 'purpose': 'resume',
+                    'legacy_id': legacy_id, 'legacy_history': history, 'current_revision': None,
+                    'progress': [], 'adoption': 'prepared'}
+            changes[task_file] = s.json_bytes(task)
+        if changes:
+            s.commit(root, changes)
+        return revision, (_sync_job_index(root, job, base, text),
+                          _sync_index(root, tasks.sync_task_index, task))
+
+
 def import_workspace(root, identity, spec):
+    index_warnings = []
+
+    def collect_index_warning(result):
+        if warning := result.get('index_sync_warning'):
+            index_warnings.append(warning)
+
     listing_links = spec.get('link_legacy_listing_jobs', [])
     if not isinstance(listing_links, list) or any(not isinstance(job, str) for job in listing_links):
         raise ValueError('link_legacy_listing_jobs must be an explicit list of business job IDs')
@@ -294,9 +377,9 @@ def import_workspace(root, identity, spec):
                 sources.append({'path': material['path'], 'id': identity, 'role': 'explicit-material-' + name})
         try:
             if mode == 'in-place':
-                legacy.register_local(root, sources, skip_runtime=True)
+                archived = legacy.register_local(root, sources, skip_runtime=True, sync_index=False)
             else:
-                legacy.import_legacy(root, sources, reuse_existing=True, skip_runtime=True)
+                archived = legacy.import_legacy(root, sources, reuse_existing=True, skip_runtime=True, sync_index=False)
             completed = _source_mapping(root, row)
             # Previous partial in-place records stored explicit paths as absolute.
             gaps = _coverage_errors(row['inventory'], completed,
@@ -310,6 +393,9 @@ def import_workspace(root, identity, spec):
         row.pop('error', None)
         row.update(sources=completed, archive_complete=True, state='archived; conversion pending')
         _save(root, identity, row)
+        if archived:
+            with s.lock(root):
+                collect_index_warning(_sync_index(root, index_db.upsert_legacy_sources_batch, archived))
     mapping = row['sources']
 
     def material_key(value):
@@ -344,8 +430,7 @@ def import_workspace(root, identity, spec):
             _save(root, identity, row)
         for requested in spec.get('tasks', []):
             new_id = jobs.business_id(requested['id'])
-            if new_id in row['tasks']:
-                continue
+            recorded = row['tasks'].get(new_id)
             old = next(task for task in row['inventory']['tasks'] if task['path'] == requested['path'])
             prefix = old['path'] + '/'
             content = s.read_json(s.path(root, mapping[prefix + requested['content']]))
@@ -366,23 +451,31 @@ def import_workspace(root, identity, spec):
             jd_key = prefix + requested.get('jd', 'JD_原始.md')
             if jd_key not in mapping:
                 raise ValueError('old task requires explicit JD mapping for resume continuation')
-            job_id = requested.get('job_id', identity + '--' + new_id)
-            if not s.exists(s.path(root, f'岗位/{job_id}/岗位.json')):
-                jobs.import_job(root, job_id, s.path(root, mapping[jd_key]), {
-                    'jd_status': requested.get('jd_status', 'UNKNOWN'),
-                    'legacy_task_id': old['identity'].get('task_id'), 'legacy_subject': old['identity'],
-                }, local_jd=mode == 'in-place')
+            job_id = jobs.business_id(requested.get('job_id', identity + '--' + new_id))
+            author = requested.get('author', 'legacy-source-author')
             legacy_id = old['identity'].get('task_id', Path(old['path']).name)
-            if not s.exists(s.path(root, tasks.task_path(new_id) + '/任务.json')):
-                tasks.create_task(root, new_id, job_id, requested.get('author', 'legacy-source-author'), legacy_id=legacy_id)
-            existing = tasks.load(root, new_id)
+            jd_member = mapping[jd_key]
+            continuation = {
+                'kind': 'source', 'path': mapping[prefix + requested['content']],
+                'config': mapping[prefix + requested['config']], 'migration': identity,
+                'job_id': job_id, 'jd': jd_member,
+                'jd_sha256': hashlib.sha256(s.read_bytes(s.path(root, jd_member))).hexdigest(),
+            }
             history = {'migration': identity, 'source': old['path'], 'originals': {key: value for key, value in mapping.items() if key.startswith(prefix)},
-                       'artifacts': old['historical_artifacts'], 'review_status': 'historical scope only; not a new approval'}
-            if existing['current_revision'] and existing.get('legacy_history', {}).get('migration') != identity:
-                raise s.Conflict('existing editable task belongs to another origin')
-            tasks.configure(root, new_id, {'legacy_id': legacy_id, 'legacy_history': history})
-            if existing['current_revision']:
-                saved = {'revision': existing['current_revision']}
+                       'artifacts': old['historical_artifacts'], 'review_status': 'historical scope only; not a new approval',
+                       'continuation': continuation}
+            revision, index_results = _prepare_task_continuation(
+                root, new_id, job_id, author, legacy_id, history,
+                {'jd_status': requested.get('jd_status', 'UNKNOWN'),
+                 'legacy_task_id': old['identity'].get('task_id'), 'legacy_subject': old['identity']},
+                local_jd=mode == 'in-place', recorded=recorded,
+            )
+            for result in index_results:
+                collect_index_warning(result)
+            if recorded is not None:
+                continue
+            if revision:
+                saved = {'revision': revision}
             else:
                 education = requested.get('education', content.get('education', []))
                 education = s.read_json(s.path(root, mapping[requested['education_file']])) if 'education_file' in requested else education
@@ -409,7 +502,9 @@ def import_workspace(root, identity, spec):
                     'content': content, 'config': config, 'sources': list(dict.fromkeys(sources)),
                     'basis_materials': row['materials'], 'education': education,
                     'selection_notes': requested.get('selection_notes', 'Historical input selected explicitly: ' + requested['content']),
-                }, requested.get('author', 'legacy-source-author'))
+                    'base_revision': None, 'source_work': continuation,
+                }, author, expected_jd_sha256=continuation['jd_sha256'])
+                collect_index_warning(saved)
             row['tasks'][new_id] = {'state': 'editable', 'source': old['path'], 'revision': saved['revision']}
             _save(root, identity, row)
         if spec.get('import_batches'):
@@ -419,33 +514,57 @@ def import_workspace(root, identity, spec):
                     jd_key = posixpath.normpath(posixpath.join(posixpath.dirname(pool), position['jd_file'])) if position.get('jd_file') else None
                     job_id = str(payload.get('batch', Path(pool).parent.name)) + '--' + str(position['seq'])
                     jd_file = s.path(root, mapping[jd_key]) if jd_key in mapping else None
-                    jobs.import_job(root, job_id, jd_file,
-                                    {**position, 'batch': payload.get('batch'), 'pool_original': pool},
-                                    resume_existing=True,
-                                    source_identity={'migration': identity, 'pool': pool, 'member': mapping.get(jd_key)},
-                                    link_legacy_listing=job_id in listing_links,
-                                    local_jd=mode == 'in-place')
+                    with s.lock(root):
+                        job, base, text, changes, _ = jobs.stage_import_job(
+                            root, job_id, jd_file,
+                            {**position, 'batch': payload.get('batch'), 'pool_original': pool},
+                            resume_existing=True,
+                            source_identity={'migration': identity, 'pool': pool, 'member': mapping.get(jd_key)},
+                            link_legacy_listing=job_id in listing_links,
+                            local_jd=mode == 'in-place',
+                        )
+                        if changes:
+                            s.commit(root, changes)
+                        collect_index_warning(_sync_job_index(root, job, base, text))
         tables = [key for key in mapping if key.endswith('.md') and key.split('/')[0] in ('07_工作记录', '10_秋招进度')]
         if 'record_tables' not in row:
             row['record_tables'] = {key: s.uid() for key in tables}
             _save(root, identity, row)
         imported_records = []
+        record_changes = {}
         for key in tables:
             for parsed in _table(s.read_text(s.path(root, mapping[key]), encoding='utf-8-sig')):
                 record_id = identity + '--' + row['record_tables'][key] + '-' + str(parsed['_line'])
-                if not s.exists(s.path(root, f'业务记录/{record_id}/当前.json')):
-                    records.create(root, record_id, {
-                        'kind': 'legacy-record', 'actor': 'legacy-source-intake',
-                        'data': {'fields': parsed, 'legacy_source': mapping[key], 'historical': True,
-                                 'meaning': 'original columns; no new submission/adoption inferred'},
-                        'dependencies': [{'kind': 'source', 'path': mapping[key], 'quote': parsed['_raw']}],
-                    })
+                rec_rel = f'业务记录/{jobs.business_id(record_id)}/当前.json'
+                if not s.exists(s.path(root, rec_rel)):
+                    deps = [{'kind': 'source', 'path': mapping[key], 'quote': parsed['_raw']}]
+                    rec_row = {
+                        'id': record_id,
+                        'kind': 'legacy-record',
+                        'actor': 'legacy-source-intake',
+                        'revision': s.uid(),
+                        'recorded_at': datetime.now(timezone.utc).isoformat(),
+                        'data': {
+                            'fields': parsed,
+                            'legacy_source': mapping[key],
+                            'historical': True,
+                            'meaning': 'original columns; no new submission/adoption inferred',
+                        },
+                        'dependencies': deps,
+                        'evidence': evidence.capture(root, deps),
+                    }
+                    record_changes[rec_rel] = s.json_bytes(rec_row)
                 imported_records.append(record_id)
+        if record_changes:
+            with s.lock(root):
+                s.commit(root, record_changes)
         row['records'] = imported_records
         row['state'] = ('requested conversions complete; other originals remain registered'
                         if mode == 'in-place' else 'requested conversions complete; other originals remain archived')
         row.pop('error', None)
         _save(root, identity, row)
+        if index_warnings:
+            return {**row, 'index_sync_warning': '\n'.join(dict.fromkeys(index_warnings))}
         return row
     except (OSError, ValueError, KeyError, StopIteration) as exc:
         row['state'] = 'partial; requested conversion failed'

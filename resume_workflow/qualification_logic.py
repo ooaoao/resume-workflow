@@ -1,7 +1,13 @@
-"""Evaluate grouped AND/OR qualification requirements."""
+"""Pure AND/OR logic screening engine; no legacy runtime imports."""
 
 def evaluate_logic(node, requirements, depth=0):
     """三态AND/OR；不适用项在组合中跳过，优先项不得成为硬门槛。"""
+    result = _eval(node, requirements, depth)
+    if depth == 0 and result == 'NOT_APPLICABLE':
+        return 'PASS'
+    return result
+
+def _eval(node, requirements, depth=0):
     if depth > 64 or not isinstance(node, dict):
         raise ValueError('资格逻辑须为有限AND/OR树')
     if set(node) == {'ref'}:
@@ -17,10 +23,10 @@ def evaluate_logic(node, requirements, depth=0):
         raise ValueError('资格逻辑只接受ref或op/children')
     if node['op'] == 'OR' and (not node['children']):
         raise ValueError('OR不得没有替代路径')
-    values = [evaluate_logic(child, requirements, depth + 1) for child in node['children']]
+    values = [_eval(child, requirements, depth + 1) for child in node['children']]
     values = [v for v in values if v != 'NOT_APPLICABLE']
     if not values:
-        return 'PASS'
+        return 'NOT_APPLICABLE'
     if node['op'] == 'AND':
         return 'FAIL' if 'FAIL' in values else 'UNCERTAIN' if 'UNCERTAIN' in values else 'PASS'
     return 'PASS' if 'PASS' in values else 'UNCERTAIN' if 'UNCERTAIN' in values else 'FAIL'

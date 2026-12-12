@@ -75,7 +75,7 @@ def main():
         'applicability': 'applicable', 'candidate_status': 'confirmed_met',
         'reason': '示例的教育原文明确记载本科。',
         'jd_ref': {'kind': 'job', 'id': job_id, 'quote': job['requirement_quote']},
-        'fact_ref': {'kind': 'source', 'path': fact_path, 'quote': quote},
+        'fact_ref': {'kind': 'source', 'fact_basis': 'candidate-proof', 'path': fact_path, 'quote': quote},
     }
     rows = run('screen', 'record', 'fictional-case', '--spec', write_json(inputs / 'screen.json', {
         'stage': 'qualification', 'actor': ACTOR, 'items': [{
@@ -108,13 +108,6 @@ def main():
     print('Saved fictional draft; rendering real A4 HTML and PDF', file=sys.stderr, flush=True)
     html = run('render', 'html', task, *chrome)
     pdf = run('render', 'pdf', task, *chrome)
-    run('record', 'create', 'fictional-application', '--spec', write_json(inputs / 'record.json', {
-        'kind': 'application', 'actor': ACTOR, 'data': {
-            'state': 'prepared', 'simulation_only': True,
-            'job_id': job_id, 'task_id': task, 'revision': saved['revision'],
-        },
-    }))
-
     checkpoint, restored = root / 'checkpoint', root / 'restored'
     run('checkpoint', checkpoint)
     call('--data-root', restored, 'restore', checkpoint)
@@ -124,9 +117,8 @@ def main():
         return call('--workspace', restored_cfg, *command)
 
     opened = continue_run('task', 'open', task)
-    record = continue_run('record', 'open', 'fictional-application')
-    if opened['current_revision'] != saved['revision'] or record['data']['state'] != 'prepared':
-        raise RuntimeError('Restored task or practice application does not match the saved state')
+    if opened['current_revision'] != saved['revision']:
+        raise RuntimeError('Restored task does not match the saved revision')
     next_task = continue_run('task', 'continue', task, '--revision', saved['revision'], '--author', ACTOR)
     preview = Path(pdf['path']) / 'pdf_preview.png'
     page_file = Path(pdf['path']) / 'resume.pdf'
@@ -138,7 +130,7 @@ def main():
         'revision': saved['revision'], 'html': str(Path(html['path']) / 'resume.html'),
         'pdf': str(page_file), 'preview': str(preview), 'pages': pages, 'page_points': a4_points,
         'html_failures': html['check']['failures'], 'pdf_failures': pdf['check']['failures'],
-        'application_state': record['data']['state'], 'restored_workspace': str(restored_cfg),
+        'restored_workspace': str(restored_cfg),
         'continued_revision': next_task['revision'],
         'scope': 'fictional local practice; no site, submission, review, or official delivery',
     }

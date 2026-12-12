@@ -1,11 +1,11 @@
 """Immutable saved origins and explicit continuations in one current workspace."""
 from pathlib import Path
-from . import storage as s, jobs, recovery
+from . import storage as s, jobs, recovery, assets
 
 
 def catalog(root):
     rows = []
-    for folder in recovery._direct_children(root, '来源保存'):
+    for folder in recovery.direct_children(root, '来源保存'):
         record = s.path(root, (folder.relative_to(root) / '登记.json').as_posix())
         if s.is_file(record):
             rows.append(s.read_json(record))
@@ -22,7 +22,7 @@ def resolve(root, handle):
     source, local = (jobs.business_id(part) for part in parts)
     row = s.read_json(s.path(root, f'来源保存/{source}/登记.json'))
     data = s.path(root, row['data_path'])
-    if s.read_json(s.path(root, row['data_path'] + '/.snapshot.json')) != recovery.SNAPSHOT:
+    if not recovery.is_complete_snapshot(s.read_json(s.path(root, row['data_path'] + '/.snapshot.json'))):
         raise ValueError('completed historical source baseline required: ' + str(data))
     return data, local, row
 
@@ -33,8 +33,12 @@ def require_current(handle):
 
 
 def _files(root):
-    return {p.relative_to(root).as_posix() for p in root.rglob('*')
-            if p.is_file() and p not in (root / '.save.lock', root / '.snapshot.json')}
+    files = set()
+    for path in root.rglob('*'):
+        relative = path.relative_to(root).as_posix()
+        if not recovery.excluded_copy_file(relative) and s.is_file(path):
+            files.add(relative)
+    return files
 
 
 def preserve(root, identity, spec):
@@ -45,25 +49,28 @@ def preserve(root, identity, spec):
     kind = spec['source_kind']
     if kind not in ('real', 'synthetic') or spec['target_kind'] != kind:
         raise ValueError('real and synthetic current facts must not be merged')
-    if source == root or source in root.parents or root in source.parents:
+    target_key, source_key = (recovery.canonical_root(location) for location in (root, source))
+    if (not s.is_dir(source) or target_key == source_key
+            or target_key in source_key.parents or source_key in target_key.parents):
         raise ValueError('existing, disjoint saved data root required')
-    for location in (root, source):
-        label = s.path(location, '资料身份.json')
-        if label.exists() and s.read_json(label)['kind'] != kind:
-            raise ValueError('declared data kind conflicts with saved identity')
     relative = f'来源保存/{identity}/data'
-    destination = s.path(root, relative)
     record = f'来源保存/{identity}/登记.json'
-    with s.lock(root):
-        recovery._ready(root)
-        recovery._ready(source)
+    first, second = (root, source) if str(target_key) < str(source_key) else (source, root)
+    with s.lock(first), s.lock(second):
+        for location in (root, source):
+            label = s.path(location, '资料身份.json')
+            if s.exists(label) and s.read_json(label)['kind'] != kind:
+                raise ValueError('declared data kind conflicts with saved identity')
+        recovery.assert_ready(root)
+        recovery.assert_ready(source)
+        destination = s.path(root, relative)
         saved = s.path(root, record)
         if saved.exists():
             row = s.read_json(saved)
             if row['original'] != str(source) or row['kind'] != kind:
                 raise s.Conflict('historical source identity/input differs')
         if destination.exists():
-            if s.read_json(s.path(root, relative + '/.snapshot.json')) != recovery.SNAPSHOT:
+            if not recovery.is_complete_snapshot(s.read_json(s.path(root, relative + '/.snapshot.json'))):
                 raise ValueError('completed historical source baseline required')
             incoming = _files(source)
             if incoming != _files(destination) or any(
@@ -71,7 +78,7 @@ def preserve(root, identity, spec):
                     for name in incoming):
                 raise s.Conflict('source differs from preserved history; use a distinct source identity')
         else:
-            recovery.backup(source, destination)
+            recovery.backup(source, destination, lock_source=False)
         if saved.exists():
             return row
         tasks = [s.read_json(s.path(destination, p.relative_to(destination).as_posix()))
@@ -85,22 +92,24 @@ def preserve(root, identity, spec):
 
 
 def baseline_missing(root, row):
+    root_abs = Path(root).absolute()
     data = row['data_path']
+    data_root = s.path(root, data)
     required = [data + '/.snapshot.json']
 
     def declared_dependencies(folder, declaration):
         binding = declaration.get('binding', declaration)
         for name in binding['files']:
-            required.append(s.path(folder, name).relative_to(root).as_posix())
+            required.append(assets.resolve_asset(data_root, folder, name).relative_to(root_abs).as_posix())
         if 'report' in declaration:
-            required.append(s.path(folder, declaration['report']).relative_to(root).as_posix())
+            required.append(s.path(folder, declaration['report']).relative_to(root_abs).as_posix())
 
     def version_declarations(folder, delivered=False):
         for relative in ('html_binding.json', 'pdf_binding.json',
                          '审查/content-page.json', '审查/pdf.json'):
             file = s.path(folder, relative)
             if delivered and relative.startswith('审查/'):
-                required.append(file.relative_to(root).as_posix())
+                required.append(file.relative_to(root_abs).as_posix())
             if file.is_file():
                 declared_dependencies(folder, s.read_json(file))
 
@@ -123,16 +132,20 @@ def baseline_missing(root, row):
                     required.extend((version + '/content.json', version + '/config.json'))
                     content_file = s.path(root, version + '/content.json')
                     if content_file.is_file():
-                        required.extend(version + '/' + relative for relative in
-                                        s.read_json(content_file).get('resources', {}).values())
+                        version_folder = s.path(root, version)
+                        required.extend(
+                            assets.resolve_asset(data_root, version_folder, relative).relative_to(root_abs).as_posix()
+                            for relative in s.read_json(content_file).get('resources', {}).values()
+                        )
                 else:
                     required.append(version + '/resume.html')
                 required.extend(version + '/' + source['snapshot'] for source in work['sources'])
         if task['job_id'] is not None:
-            job_base = data + '/岗位/' + jobs.business_id(task['job_id'])
-            required.extend((job_base + '/岗位.json', job_base + '/备注.md'))
+            job_rel_dir = jobs.job_dir_rel(data_root, task['job_id'])
+            job_base = data + '/' + job_rel_dir
+            required.append(job_base + '/岗位.json')
             job_file = s.path(root, job_base + '/岗位.json')
-            if job_file.is_file():
+            if s.is_file(job_file):
                 job = s.read_json(job_file)
                 if job['jd'] is not None:
                     required.append(data + '/' + job['jd'])
@@ -148,7 +161,7 @@ def baseline_missing(root, row):
             version_declarations(folder, delivered=True)
     missing = [name for name in sorted(set(required)) if not s.path(root, name).is_file()]
     marker = s.path(root, data + '/.snapshot.json')
-    if marker.is_file() and s.read_json(marker) != recovery.SNAPSHOT:
+    if marker.is_file() and not recovery.is_complete_snapshot(s.read_json(marker)):
         missing.append(data + '/.snapshot.json')
     return missing
 
@@ -184,7 +197,7 @@ def _current_task(root, handle, author):
     original = tasks.load(data, local)
     record = f"来源保存/{row['id']}/接续/{local}.json"
     with s.lock(root):
-        recovery._ready(root)
+        recovery.assert_ready(root)
         if s.path(root, record).exists():
             target = s.read_json(s.path(root, record))
             task = tasks.load(root, target['task'])
@@ -211,7 +224,9 @@ def _current_task(root, handle, author):
                 if jd is not None:
                     changes[jd] = s.path(data, source_job['jd']).read_bytes()
                 changes[base + '/岗位.json'] = s.json_bytes(job)
-                changes[base + '/备注.md'] = s.path(data, f"岗位/{original['job_id']}/备注.md").read_bytes()
+                src_note = s.path(data, jobs.job_dir_rel(data, original['job_id']) + '/备注.md')
+                if s.is_file(src_note):
+                    changes[base + '/备注.md'] = s.read_bytes(src_note)
                 changes[job_record] = s.json_bytes({'job': job_id})
         task = {'id': task_id, 'job_id': job_id, 'author': author,
                 'purpose': original['purpose'], 'legacy_id': original.get('legacy_id'),

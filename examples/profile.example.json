@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "render": {
+    "expected_fonts": {
+      "font_w04": "NotoSerifSC-Regular",
+      "font_w05": "NotoSerifSC-Medium"
+    },
+    "require_photo": false
+  },
+  "webcopy": {
+    "entry_mappings": {
+      "1": ["1.1", "1.2", "1.3"],
+      "9": ["9.1", "9.2"]
+    },
+    "merged_entry_rules": [
+      {
+        "source_id": "8.2",
+        "keyword": "示例制图培训",
+        "target_webcopy_ids": ["2.2", "7"],
+        "note": "培训经历已并入对应教育与荣誉条目"
+      }
+    ],
+    "core_experience_prefixes": ["2.1", "2.2", "3.", "4.", "5.", "6."],
+    "summary_entry_ids": ["10.1", "10.2"]
+  },
+  "checklist": {
+    "number_table_chapters": ["七"],
+    "number_table_title_keywords": ["荣誉", "奖项", "获奖", "奖学金"]
+  },
+  "legacy_exclude_prefixes": []
+}

@@ -1,4 +1,6 @@
-"""Render explicitly supplied resume content and resources using the bundled templates."""
+"""Presentation logic and formatting helpers.
+Adaptation: explicit local resources/education; no old release or task authority.
+"""
 from pathlib import Path
 from html.parser import HTMLParser
 import html, re, json, base64
@@ -6,6 +8,7 @@ import pymupdf
 ROOT = Path(__file__).parent
 GENERATED_HTML_MAX_BYTES = 64 * 1024 * 1024
 RESOURCE_MEMBERS = ('font_w04', 'font_w05', 'photo')
+REQUIRED_FONT_MEMBERS = ('font_w04', 'font_w05')
 
 def read(p):
     return json.loads(p.read_text(encoding='utf8'))
@@ -13,20 +16,20 @@ def read(p):
 def file_content(p):
     return p.read_bytes()
 
-def safe_path(p, **kw):
-    return Path(p)
-
-def preview_resource_content(key, p):
-    return p.read_bytes()
-
 class PassiveMarkup(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.urls = []
+        self.style_urls = []
         self.section = None
         self.configs = []
         self.buffer = []
+        self.langs = []
+        self.headings = []
+        self.alts = []
+        self.school_ids = []
+        self.heading_depth = 0
 
     def handle_starttag(self, tag, attrs):
         if len(dict(attrs)) != len(attrs):
@@ -50,10 +53,24 @@ class PassiveMarkup(HTMLParser):
             if tag != 'img':
                 raise ValueError('HTML resource forbidden')
             self.urls.append(attrs['src'])
+        if tag == 'html':
+            self.langs.append(attrs.get('lang'))
+        if tag == 'img':
+            self.alts.append(attrs.get('alt'))
+        classes = attrs.get('class', '').split()
+        if 'edu' in classes:
+            self.school_ids.append(attrs.get('data-school-id'))
+        if 'section-title' in classes:
+            self.headings.append('')
+            self.heading_depth = 1
+        elif self.heading_depth:
+            self.heading_depth += 1
 
     def handle_data(self, value):
         if self.section:
             self.buffer.append(value)
+        if self.heading_depth:
+            self.headings[-1] += value
 
     def handle_endtag(self, tag):
         if tag == self.section:
@@ -63,16 +80,31 @@ class PassiveMarkup(HTMLParser):
             else:
                 if re.search('@import|expression\\s*\\(|javascript:|\\\\|<', value, re.I):
                     raise ValueError('active CSS forbidden')
-                self.urls.extend(re.findall('url\\(\\s*["\\\']?([^"\\\')\\s]+)', value, re.I))
+                urls = re.findall('url\\(\\s*["\\\']?([^"\\\')\\s]+)', value, re.I)
+                self.style_urls.extend(urls)
+                self.urls.extend(urls)
             self.section = None
             self.buffer = []
+        if self.heading_depth:
+            self.heading_depth -= 1
 
-def validate_html(source, config, approved_urls):
-    parsed = PassiveMarkup()
-    parsed.feed(source)
-    parsed.close()
-    if parsed.section is not None or source.count('<head>') != 1 or parsed.configs != [config] or (len(parsed.urls) != 3) or (set(parsed.urls) != set(approved_urls)):
+DocumentMarkup = PassiveMarkup
+
+def validate_html(source, config, approved_urls, *, parsed=None):
+    if parsed is None:
+        parsed = PassiveMarkup()
+        parsed.feed(source)
+        parsed.close()
+    if (
+        parsed.section is not None
+        or source.count('<head>') != 1
+        or parsed.configs != [config]
+        or not approved_urls
+        or len(parsed.urls) != len(approved_urls)
+        or set(parsed.urls) != set(approved_urls)
+    ):
         raise ValueError('HTML config/resource binding mismatch')
+    return parsed
 
 def esc(s):
     return html.escape(str(s), quote=True)
@@ -109,6 +141,10 @@ def validate_config(config):
         if any((not isinstance(baseline[k], str) or not re.fullmatch('[0-9a-f]{64}', baseline[k]) for k in ['report_sha256', 'config_sha256'])):
             raise ValueError('invalid education baseline SHA256')
     result = {'preset': config['preset'], 'values': vals}
+    if 'label_layout' in config:
+        if config['label_layout'] != 'shared':
+            raise ValueError('unknown label layout')
+        result['label_layout'] = 'shared'
     if baseline is not None:
         result['education_baseline'] = baseline
     return result
@@ -180,13 +216,15 @@ class LocaleMarkup(HTMLParser):
         if self.heading_depth:
             self.headings[-1] += data
 
-def locale_markup_failures(source, locale, education, named_values=None, *, education_selected=False):
+def locale_markup_failures(source, locale, education, named_values=None, *, education_selected=False, has_photo=True, parsed=None):
     data = {'locale': locale}
     if named_values is not None:
         data['locale_values'] = named_values
     values = content_locale_values(data)
-    parsed = LocaleMarkup()
-    parsed.feed(source)
+    if parsed is None:
+        parsed = LocaleMarkup()
+        parsed.feed(source)
+        parsed.close()
     failures = []
     if parsed.langs != [values['LANG']]:
         failures.append('document locale mismatch')
@@ -195,12 +233,13 @@ def locale_markup_failures(source, locale, education, named_values=None, *, educ
     shown = [headings[0], *([headings[1]] if len(keys) == 3 and len(headings) > 1 else []), headings[-1]] if headings else []
     if len(headings) < len(keys) or shown != [values[k] for k in keys] or (education_selected and (not education) and (values['EDUCATION_HEADING'] in headings)):
         failures.append('locale heading mismatch')
-    if parsed.alts != [values['PORTRAIT_ALT']]:
+    expected_alts = [values['PORTRAIT_ALT']] if has_photo else []
+    if parsed.alts != expected_alts:
         failures.append('portrait locale mismatch')
     if parsed.school_ids != [e['school_id'] for e in validate_education(education, locale, selected=education_selected)]:
         failures.append('canonical school identity markup mismatch')
     return failures
-REQUIRED_TEMPLATE_FRAGMENTS = {'PROJECT_NAME': ['V0'], 'PROJECT_OPTION': ['V0', 'V1'], 'PROJECT_HEADER': ['V0'], 'PAGE_OPEN': ['V0', 'V1', 'V2', 'LANG'], 'CONTACT_OPEN': ['V0', 'V1', 'V2', 'V3'], 'METRIC': ['V0', 'V1'], 'PROFILE_EDUCATION_OPEN': ['V0', 'V1', 'PORTRAIT_ALT', 'PROFILE_HEADING', 'EDUCATION_HEADING'], 'EDUCATION_ROW': ['V0', 'V1', 'V2', 'V3', 'SCHOOL_ID'], 'EDUCATION_NOTE': ['V0'], 'EDUCATION_CLOSE': [], 'EDUCATION_SECTION_CLOSE': [], 'SECTION_OPEN': ['V0', 'V1'], 'SECTION_OPEN_PLAIN': ['V0'], 'PROJECT_OPEN': ['V0', 'V1'], 'PROJECT_ROW': ['V0', 'V1'], 'PROJECT_CLOSE': [], 'SECTION_CLOSE': [], 'SKILLS_OPEN': ['SKILLS_HEADING'], 'SKILL_ROW': ['V0', 'V1'], 'PAGE_CLOSE': ['V0'], 'EMPHASIS': ['TEXT']}
+REQUIRED_TEMPLATE_FRAGMENTS = {'PROJECT_NAME': ['V0'], 'PROJECT_OPTION': ['V0', 'V1'], 'PROJECT_HEADER': ['V0'], 'PAGE_OPEN': ['V0', 'V1', 'V2', 'LANG'], 'CONTACT_OPEN': ['V0', 'V1', 'V2', 'V3'], 'METRIC': ['V0', 'V1'], 'PROFILE_EDUCATION_OPEN': ['V0', 'V1', 'PORTRAIT_ALT', 'PROFILE_HEADING', 'EDUCATION_HEADING'], 'PROFILE_EDUCATION_OPEN_NO_PHOTO': ['V1', 'PROFILE_HEADING', 'EDUCATION_HEADING'], 'EDUCATION_ROW': ['V0', 'V1', 'V2', 'V3', 'SCHOOL_ID'], 'EDUCATION_NOTE': ['V0'], 'EDUCATION_CLOSE': [], 'EDUCATION_SECTION_CLOSE': [], 'SECTION_OPEN': ['V0', 'V1'], 'SECTION_OPEN_PLAIN': ['V0'], 'PROJECT_OPEN': ['V0', 'V1'], 'PROJECT_ROW': ['V0', 'V1'], 'PROJECT_CLOSE': [], 'SECTION_CLOSE': [], 'SKILLS_OPEN': ['SKILLS_HEADING'], 'SKILL_ROW': ['V0', 'V1'], 'PAGE_CLOSE': ['V0'], 'EMPHASIS': ['TEXT']}
 
 def load_template():
     path = ROOT / '02_模板/简历结构.html'
@@ -234,10 +273,18 @@ def project_header(p, fragment):
             parts.append(fragment('PROJECT_OPTION', V0=cls, V1=esc(value)))
     return fragment('PROJECT_HEADER', V0=''.join(parts))
 
-def note_has_content(value):
-    return isinstance(value, str) and bool(re.search('[\\u3400-\\u9fffA-Za-z0-9]', value)) and (not re.search('待填写|待补充|占位|亮点\\s*\\d|TODO', value, re.I))
+def _collect_strings(value, out):
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _collect_strings(v, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_strings(item, out)
 
-def generated_document(data, config, data_root, *, resource_context=None, preview=False, education=None):
+
+def generated_document(data, config, data_root, *, resource_context=None, preview=False, education=None, subset_fonts=False, require_photo=None):
     """One generation seam for compose and backend reconstruction, with no writes."""
     fragment, template_info = load_template()
     locale = data.get('locale', 'zh-CN')
@@ -250,27 +297,58 @@ def generated_document(data, config, data_root, *, resource_context=None, previe
     if not selected:
         if 'education_record_ids' in data:
             raise ValueError('education requires bound task source')
-        education = localized_education(data.get('education'), locale)
-    else:
-        education = validate_education(education, locale, selected=True)
+        raise ValueError('explicit source-bound education required')
+    education = validate_education(education, locale, selected=True)
+    if require_photo is None:
+        from . import profile_config
+        require_photo = bool(profile_config.load_profile(data_root)['render']['require_photo'])
+    paths = data.get('resources')
+    photo_val = paths.get('photo') if isinstance(paths, dict) else None
+    has_photo = bool(isinstance(photo_val, (str, Path)) and str(photo_val).strip())
+    required_members = RESOURCE_MEMBERS if require_photo else REQUIRED_FONT_MEMBERS
+    if not isinstance(paths, dict) or any(
+        name not in paths or not isinstance(paths[name], (str, Path)) or not str(paths[name]).strip()
+        for name in required_members
+    ):
+        missing = [
+            name for name in required_members
+            if not isinstance(paths, dict) or name not in paths or not isinstance(paths[name], (str, Path)) or not str(paths[name]).strip()
+        ]
+        raise ValueError('经典 A4 的 content.json 缺少 resources 路径：' + ', '.join(missing))
     resources = {'structure_template': template_info}
     read_members = {}
+    used_text = ''
+    if subset_fonts:
+        buf = []
+        _collect_strings(data, buf)
+        _collect_strings(education, buf)
+        _collect_strings(localized, buf)
+        used_text = ''.join(buf)
 
     def member_bytes(key, mime):
         """每个成员同一次生成只读盘一次；字体记录实际字节的内部名。"""
         if key not in read_members:
-            paths = data.get('resources')
-            if not isinstance(paths, dict) or key not in paths:
-                missing = [name for name in RESOURCE_MEMBERS if not isinstance(paths, dict) or name not in paths]
-                raise ValueError('经典 A4 的 content.json 缺少 resources 路径：' + ', '.join(missing))
             try:
-                p = safe_path(paths[key], file=True)
+                p = Path(paths[key])
             except (ValueError, TypeError) as exc:
                 raise ValueError('content.json resources.' + key + ': ' + str(exc)) from exc
-            content = preview_resource_content(key, p)
+            content = file_content(p)
             record = {'path': str(p)}
             if key != 'photo':
-                record['font_name'] = pymupdf.Font(fontbuffer=content).name
+                orig_name = pymupdf.Font(fontbuffer=content).name
+                font_name = orig_name
+                if subset_fonts:
+                    from . import assets
+                    sub_bytes, did_subset, subset_reason = assets.subset_font_bytes_detailed(
+                        content, used_text, expected_name=orig_name
+                    )
+                    if did_subset:
+                        content = sub_bytes
+                        record['subset'] = True
+                        font_name = pymupdf.Font(fontbuffer=content).name
+                    elif subset_reason:
+                        record['subset_reason'] = subset_reason
+                record['font_name'] = font_name
             read_members[key] = (content, record)
         return read_members[key]
 
@@ -281,12 +359,18 @@ def generated_document(data, config, data_root, *, resource_context=None, previe
     css = file_content(ROOT / '02_模板/简历样式.css').decode('utf8')
     css = css.replace('{{FONT_W04}}', embed('font_w04', 'font/ttf')).replace('{{FONT_W05}}', embed('font_w05', 'font/ttf'))
     css = css.replace('{{PAGE_CONFIG}}', ';'.join(('--' + k + ':' + str(v) for k, v in config['values'].items())))
-    photo = embed('photo', 'image/jpeg')
-    h = [fragment('PAGE_OPEN', V0=esc(data['title']), V1=css, V2=config['preset'].lower(), LANG=localized['LANG'])]
+    body_classes = config['preset'].lower()
+    if config.get('label_layout') == 'shared':
+        body_classes += ' labels-shared'
+    h = [fragment('PAGE_OPEN', V0=esc(data['title']), V1=css, V2=body_classes, LANG=localized['LANG'])]
     h += [fragment('CONTACT_OPEN', V0=esc(data['name']), V1=esc(data['alias']), V2=esc(data['role']), V3=esc(data['contact']))]
     for value, label in data['metrics']:
         h += [fragment('METRIC', V0=esc(value), V1=esc(label))]
-    intro = fragment('PROFILE_EDUCATION_OPEN', V0=photo, V1=rich(data['summary'], fragment), **{k: localized[k] for k in ['PORTRAIT_ALT', 'PROFILE_HEADING', 'EDUCATION_HEADING']})
+    if has_photo:
+        photo = embed('photo', 'image/jpeg')
+        intro = fragment('PROFILE_EDUCATION_OPEN', V0=photo, V1=rich(data['summary'], fragment), **{k: localized[k] for k in ['PORTRAIT_ALT', 'PROFILE_HEADING', 'EDUCATION_HEADING']})
+    else:
+        intro = fragment('PROFILE_EDUCATION_OPEN_NO_PHOTO', V1=rich(data['summary'], fragment), **{k: localized[k] for k in ['PROFILE_HEADING', 'EDUCATION_HEADING']})
     if selected and (not education):
         tail = '<section><div class="section-title">' + localized['EDUCATION_HEADING'] + '</div>'
         if not intro.endswith(tail):
@@ -327,13 +411,22 @@ def generated_document(data, config, data_root, *, resource_context=None, previe
     raw = '\n'.join(h)
     if len(raw.encode('utf8')) > GENERATED_HTML_MAX_BYTES:
         raise ValueError('generated HTML too large')
-    locale_fails = locale_markup_failures(raw, locale, education, localized, education_selected=selected)
+    parsed_markup = PassiveMarkup()
+    parsed_markup.feed(raw)
+    parsed_markup.close()
+    locale_fails = locale_markup_failures(
+        raw, locale, education, localized,
+        education_selected=selected, has_photo=has_photo, parsed=parsed_markup,
+    )
     if locale_fails:
         raise ValueError('; '.join(locale_fails))
     if re.search('待填写|信号值|岗位价值标签\\s*[1-4]|应聘[：:]XX|\\{\\{', raw):
         raise ValueError('placeholder')
-    approved = ['data:' + mime + ';base64,' + base64.b64encode(read_members[key][0]).decode() for key, mime in [('font_w04', 'font/ttf'), ('font_w05', 'font/ttf'), ('photo', 'image/jpeg')]]
-    validate_html(raw, config, approved)
+    approved_members = [('font_w04', 'font/ttf'), ('font_w05', 'font/ttf')]
+    if has_photo:
+        approved_members.append(('photo', 'image/jpeg'))
+    approved = ['data:' + mime + ';base64,' + base64.b64encode(read_members[key][0]).decode() for key, mime in approved_members]
+    validate_html(raw, config, approved, parsed=parsed_markup)
     return (raw, config, education, localized, resources)
 
 def _font_identity_candidate(f):
@@ -344,12 +437,12 @@ def _font_identity_candidate(f):
     return ps if isinstance(ps, str) and ps.strip() else f.get('familyName', '')
 
 def _font_identity_hits(candidate, declared):
-    c = _font_identity_norm(candidate)
+    c = font_identity_norm(candidate)
     if len(c) < 4:
         return set()
     return {w for w, n in declared.items() if c == n or n.startswith(c)}
 
-def _pdf_font_identity_failures(entries, expected):
+def pdf_font_identity_failures(entries, expected):
     """Both declared font identities must be actually embedded. Subset
     prefixes are stripped per producer practice; a bare family prefix that
     overlaps both declarations is disambiguated from the parsed internal name
@@ -359,15 +452,15 @@ def _pdf_font_identity_failures(entries, expected):
     for f in entries:
         if not f.get('bytes'):
             continue
-        norm_base = _font_identity_norm(re.sub('^[A-Z]{6}\\+', '', str(f.get('name', ''))))
-        matches = {w for w, n in expected.items() if norm_base == _font_identity_norm(n) or (len(norm_base) >= 4 and _font_identity_norm(n).startswith(norm_base))}
+        norm_base = font_identity_norm(re.sub('^[A-Z]{6}\\+', '', str(f.get('name', ''))))
+        matches = {w for w, n in expected.items() if norm_base == font_identity_norm(n) or (len(norm_base) >= 4 and font_identity_norm(n).startswith(norm_base))}
         if len(matches) != 1 and f.get('buf'):
             try:
-                parsed = _font_identity_norm(pymupdf.Font(fontbuffer=f['buf']).name)
+                parsed = font_identity_norm(pymupdf.Font(fontbuffer=f['buf']).name)
             except Exception:
                 parsed = ''
             if len(parsed) >= 4:
-                matches = {w for w, n in expected.items() if parsed == _font_identity_norm(n) or _font_identity_norm(n).startswith(parsed)}
+                matches = {w for w, n in expected.items() if parsed == font_identity_norm(n) or font_identity_norm(n).startswith(parsed)}
         if not matches:
             fails.append('PDF embedded font identity mismatch: ' + str(f.get('name')))
         elif len(matches) == 1:
@@ -377,8 +470,12 @@ def _pdf_font_identity_failures(entries, expected):
             fails.append('PDF embedded font identity missing: %s (weight %s)' % (n, w))
     return fails
 
-def _font_identity_norm(name):
+_pdf_font_identity_failures = pdf_font_identity_failures
+
+def font_identity_norm(name):
     return re.sub('[\\s\\-_]+', '', str(name)).lower()
+
+_font_identity_norm = font_identity_norm
 
 def platform_font_failures(dom, expected):
     """Actual rendered font evidence from CDP representative nodes.
@@ -397,7 +494,7 @@ def platform_font_failures(dom, expected):
     rows = dom.get('platformFonts') if isinstance(dom, dict) else None
     if not isinstance(rows, list) or not rows:
         return ['platform font evidence incomplete']
-    declared = {w: _font_identity_norm(n) for w, n in expected.items()}
+    declared = {w: font_identity_norm(n) for w, n in expected.items()}
     failures = []
     for row in rows:
         if not isinstance(row, dict):

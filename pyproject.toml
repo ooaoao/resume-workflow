@@ -4,15 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "resume-workflow-next"
-version = "0.1.0"
+version = "0.4.0"
+description = "Local-first, source-bound resume authoring, job screening, and application material preparation"
+readme = "README.md"
+license = {text = "AGPL-3.0-only"}
 requires-python = ">=3.11"
-dependencies = ["PyMuPDF>=1.25", "PyYAML>=6"]
+dependencies = ["PyMuPDF>=1.25", "PyYAML>=6", "fonttools[woff]>=4.50"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 resume-workflow = "resume_workflow.cli:main"
 
 [tool.setuptools.package-data]
-resume_workflow = ["02_模板/*", "renderer/*.mjs"]
+resume_workflow = ["02_模板/*", "renderer/*.mjs", "config/*.json"]
 
 [tool.setuptools.packages.find]
 include = ["resume_workflow*"]

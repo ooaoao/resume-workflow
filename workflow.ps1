@@ -1,10 +1,18 @@
 $ErrorActionPreference = 'Stop'
-Push-Location -LiteralPath $PSScriptRoot
+$workflowPython = Join-Path $PSScriptRoot '.venv/Scripts/python.exe'
+if (-not (Test-Path -LiteralPath $workflowPython -PathType Leaf)) {
+    $workflowPython = 'python'
+}
+$workflowOriginalPythonPath = $env:PYTHONPATH
 try {
-    & python -B -m resume_workflow @args
+    $env:PYTHONPATH = $PSScriptRoot
+    if ($workflowOriginalPythonPath) {
+        $env:PYTHONPATH += [IO.Path]::PathSeparator + $workflowOriginalPythonPath
+    }
+    & $workflowPython -B -P -m resume_workflow @args
     $workflowExitCode = $LASTEXITCODE
 }
 finally {
-    Pop-Location
+    $env:PYTHONPATH = $workflowOriginalPythonPath
 }
 exit $workflowExitCode

@@ -1,0 +1,27 @@
+{
+  "jd_statuses": ["全文", "部分", "摘要", "UNKNOWN"],
+  "completeness_fields": ["jd_status", "content_completeness", "jd_completeness"],
+  "completeness_map": {
+    "全文": "全文",
+    "full": "全文",
+    "complete": "全文",
+    "部分": "部分",
+    "partial": "部分",
+    "incomplete": "部分",
+    "摘要": "摘要",
+    "summary": "摘要",
+    "excerpt": "摘要",
+    "unknown": "UNKNOWN",
+    "未知": "UNKNOWN"
+  },
+  "missing_fields_ignore": ["none", "null", ""],
+  "known_section_headers": [
+    "职位描述", "职位要求", "岗位职责", "岗位描述", "岗位要求",
+    "任职要求", "任职资格", "工作职责", "工作内容", "基本要求",
+    "加分项", "优先条件"
+  ],
+  "field_aliases": {
+    "cohort": ["cohort_year", "cohort"],
+    "batch_status": ["campaign_status", "batch_status"]
+  }
+}
